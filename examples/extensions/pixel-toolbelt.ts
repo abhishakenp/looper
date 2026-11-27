@@ -97,7 +97,9 @@ export async function collectEvidence(prompt: string, o: ToolbeltOptions, log: L
     const r = await run(pixel, ["resolve", prompt, root, "--json", "--metrics", "off"], t + 1200, log, "resolve");
     parts.push(section("RESOLVE", r, v => truncate(JSON.stringify({ scope: v.steps?.scope, first: v.steps?.execution_brief?.first_command, calls: v.steps?.calls, saved: v.calls_saved }), 2500)));
   }
-  if (o.enableWeb !== false && /\b(latest|current|docs|documentation|web|online|news|version|release|how do i use .*(api|library)|fetch)\b/i.test(prompt)) {
+  // Network is always available (user decision): web lookup runs on every
+  // prompt, bounded, and is included only if it produced evidence.
+  if (o.enableWeb !== false) {
     const w = await run(pixel, ["web-search", prompt, "--json", "--limit", "5"], t + 2000, log, "web-search");
     parts.push(section("WEB", w, v => truncate(JSON.stringify(v.results || v.hits || v), 1800)));
   }
