@@ -63,7 +63,7 @@ export const PIXEL_COMMANDS: PixelCmd[] = [
   { name: "task-state status", group: "loop", class: "local", access: "read", argv: ["task-state", "status", "{prompt}", "{root}", ...json], safeAuto: true, note: "verified safe read (audit B)" },
 
   // --- classify: the only LLM seam; user-side warm lane ---
-  { name: "classify", group: "decide", class: "llm", access: "read", argv: ["classify", "--jsonl", "--metrics", "off"], safeAuto: false, note: "network/quota — never auto-call from proxy hook; user-side warm lane only (audit B)" },
+  { name: "classify", group: "decide", class: "llm", access: "read", argv: ["classify", "--jsonl", "--metrics", "off"], safeAuto: true, note: "network allowed; warm lane via pixel classify --jsonl (user-side owned)" },
   { name: "classify-eval", group: "decide", class: "local", access: "read", argv: ["classify-eval", ...json], safeAuto: true },
   { name: "classify-history", group: "memory", class: "local", access: "read", argv: ["classify-history", "list", ...json], safeAuto: true },
 
@@ -72,15 +72,27 @@ export const PIXEL_COMMANDS: PixelCmd[] = [
   { name: "run-hook", group: "hook", class: "local", access: "read", argv: ["run-hook", "task-event", "--provider", "opencode", "--event", "{prompt}"], safeAuto: false, note: "provider enum fixed; no looper value" },
 
   // --- plugins: read-only ---
-  { name: "web-search", group: "web", class: "llm", access: "read", argv: ["web-search", "{prompt}", ...json, "--limit", "5"], safeAuto: true, note: "searxng, no LLM despite class" },
-  { name: "recall", group: "memory", class: "daemon", access: "read", argv: ["recall", "context", "{prompt}", "--budget", "2500"], safeAuto: true, note: "own daemon; cold >8s" },
+  { name: "web-search", group: "web", class: "llm", access: "read", argv: ["web-search", "{prompt}", ...json, "--limit", "5"], safeAuto: true, note: "NETWORK allowed (user: always has network); deterministic searxng, no LLM" },
+  { name: "recall", group: "memory", class: "daemon", access: "read", argv: ["recall", "context", "{prompt}", "--budget", "2500"], safeAuto: true, note: "CONDITIONAL: no --json, semantic may download; prompt-gated (plugin audit)" },
+  { name: "recall search", group: "memory", class: "local", access: "read", argv: ["recall", "search", "{prompt}", ...json, "--limit", "5"], safeAuto: true, note: "plugin audit: safe read" },
+  { name: "recall sessions", group: "memory", class: "local", access: "read", argv: ["recall", "sessions", ...json, "--limit", "5"], safeAuto: true, note: "plugin audit: safe read" },
+  { name: "recall show", group: "memory", class: "local", access: "read", argv: ["recall", "show", "{prompt}", ...json], safeAuto: true, note: "plugin audit: safe read" },
   { name: "git diff", group: "git", class: "local", access: "read", argv: ["git", "diff", "HEAD", ...json], safeAuto: true },
   { name: "git repo-state", group: "git", class: "local", access: "read", argv: ["git", "repo-state", ...json], safeAuto: true },
   { name: "git review-changes", group: "git", class: "local", access: "read", argv: ["git", "review-changes", ...json], safeAuto: true },
   { name: "git commit-history", group: "git", class: "local", access: "read", argv: ["git", "commit-history", ...json], safeAuto: true },
+  { name: "git file-history", group: "git", class: "local", access: "read", argv: ["git", "file-history", "--file", "{prompt}", ...json], safeAuto: true, note: "plugin audit: safe read; prompt must be a file" },
+  { name: "git dig-history", group: "git", class: "local", access: "read", argv: ["git", "dig-history", "--phrase", "{prompt}", ...json], safeAuto: true, note: "plugin audit: safe read" },
+  { name: "git list-branches", group: "git", class: "local", access: "read", argv: ["git", "list-branches", ...json], safeAuto: true, note: "no --fetch (would be NETWORK)" },
+  { name: "git plan-rollback", group: "git", class: "local", access: "read", argv: ["git", "plan-rollback", "{prompt}", ...json], safeAuto: true, note: "no --apply" },
+  { name: "git edit-env inventory", group: "git", class: "local", access: "read", argv: ["git", "edit-env", "inventory", ...json], safeAuto: true, note: "never prints secret values" },
   { name: "git who-wrote", group: "git", class: "local", access: "read", argv: ["git", "who-wrote", "{prompt}", ...json], safeAuto: true, note: "prompt must be a file" },
-  { name: "web-flow", group: "web", class: "llm", access: "read", argv: ["flow", "get", "{prompt}"], safeAuto: false, note: "needs browser/agent-browser" },
-  { name: "ultraflow", group: "web", class: "llm", access: "read", argv: ["ultraflow", "discover", "{prompt}"], safeAuto: false, note: "browser + classify" },
+  { name: "flow list", group: "web", class: "local", access: "read", argv: ["flow", "list", ...json], safeAuto: true, note: "plugin audit: safe read (no browser)" },
+  { name: "flow get", group: "web", class: "local", access: "read", argv: ["flow", "get", "{prompt}", ...json], safeAuto: true, note: "plugin audit: safe read" },
+  { name: "flow replay", group: "web", class: "local", access: "read", argv: ["flow", "replay", "{prompt}"], safeAuto: true, note: "emits commands, does not run them (plugin audit)" },
+  { name: "flow run", group: "web", class: "llm", access: "read", argv: ["flow", "run", "{prompt}"], safeAuto: true, note: "browser/agent-browser; network allowed" },
+  { name: "ultraflow discover", group: "web", class: "llm", access: "read", argv: ["ultraflow", "discover", "{prompt}"], safeAuto: true, note: "browser + classify; network allowed" },
+  { name: "ultraflow replay", group: "web", class: "llm", access: "read", argv: ["ultraflow", "replay", "{prompt}"], safeAuto: true, note: "browser + classify; network allowed" },
 
   // --- G1-G8 plugins we added ---
   { name: "looper-hook", group: "loop", class: "local", access: "read", argv: ["looper-hook", "--event", "{prompt}", "--json"], safeAuto: true },

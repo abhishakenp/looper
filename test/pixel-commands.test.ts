@@ -12,10 +12,13 @@ test("registry covers all audited core groups and plugins", () => {
   }
 });
 
-test("never auto-call mutating or network-quota commands", () => {
-  const bad = ["plan", "classify", "approve", "taskpack"];
+test("mutating commands are never auto-safe; network reads are allowed", () => {
+  const mutating = ["plan", "approve", "taskpack", "leases claim", "handoff offer"];
   for (const c of PIXEL_COMMANDS) {
-    if (bad.includes(c.name)) expect(c.safeAuto, `${c.name} must not be auto-safe`).toBe(false);
+    if (mutating.includes(c.name)) expect(c.safeAuto, `${c.name} must not be auto-safe`).toBe(false);
+  }
+  for (const n of ["web-search", "classify", "ultraflow discover"]) {
+    expect(PIXEL_COMMANDS.find(c => c.name === n)?.safeAuto, `${n} network read should be auto-safe`).toBe(true);
   }
 });
 
