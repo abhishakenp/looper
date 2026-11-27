@@ -8,12 +8,11 @@
  * cached prefix so the LLM sees evidence instead of a search problem.
  *
  * Fail-open: any pixel error/deadline → pass unchanged.
- * Default mode `augment` (LLM still answers). `skip` is opt-in for exact lists.
+ * LLM always produces the final answer — pixel only supplies evidence.
  */
 import { parseBody, safeAppendContext } from "looper-core";
 
 export const EVIDENCE_KEY = "pixel-evidence";
-export const ANSWER_KEY = "pixel-answer";
 
 export function textHash(s: string): string {
   let h = 0x811c9dc5;
@@ -54,7 +53,7 @@ export function evidencePack(brief: any, resolve?: any, maxChars = 8000): string
 export default function pixelFirst({ on, log, state, memo, config, effect }: any) {
   const cfg: Record<string, any> = config || {};
   if (cfg.enabled === false) return;
-  const mode = cfg.mode === "skip" ? "skip" : cfg.mode === "dry-run" ? "dry-run" : "augment";
+  const mode = cfg.mode === "dry-run" ? "dry-run" : "augment";
   const timeoutMs = Number(cfg.timeoutMs) || 2500;
   const maxChars = Number(cfg.maxChars) || 8000;
   const pixel = cfg.pixel || "pixel";
@@ -108,14 +107,6 @@ export default function pixelFirst({ on, log, state, memo, config, effect }: any
         log("[pixel-first] dry-run", `prompt=${prompt.slice(0, 60)}`, `packChars=${pack.length}`);
         await state.set("pixel-first:last", { prompt: prompt.slice(0, 200), pack: pack.slice(0, 1000), at: Date.now() });
         return { action: "pass" };
-      }
-      if (mode === "skip" && /^(list|show|which files|what files)\b/i.test(prompt.trim())) {
-        // Exact list: answer client-only, no LLM call.
-        const r = await safeAppendContext({ body, context: pack, key: ANSWER_KEY, seen } as any);
-        if (r.injected) {
-          log("[pixel-first] skip-answer injected", `boundary=${r.boundary.boundaryIndex}`);
-          return { action: "respond", response: { status: 200, headers: { "content-type": "text/plain" }, body: pack } };
-        }
       }
       const r = await safeAppendContext({ body, context: pack, key: EVIDENCE_KEY, seen } as any);
       if (r.injected) log("[pixel-first] evidence appended", `boundary=${r.boundary.boundaryIndex}`, `safe=${r.safe}`);
