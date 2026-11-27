@@ -11,6 +11,7 @@
  * LLM always produces the final answer — pixel only supplies evidence.
  */
 import { parseBody, safeAppendContext } from "looper-core";
+import { collectEvidence } from "./pixel-toolbelt.js";
 
 export const EVIDENCE_KEY = "pixel-evidence";
 
@@ -57,43 +58,22 @@ export default function pixelFirst({ on, log, state, memo, config, effect }: any
   const timeoutMs = Number(cfg.timeoutMs) || 2500;
   const maxChars = Number(cfg.maxChars) || 8000;
   const pixel = cfg.pixel || "pixel";
-  const briefParts = Number(cfg.briefParts) || 3;
-  const useResolve = cfg.resolve !== false;
   const seen = { get: <T>(k: string) => state.get<T>(k), set: <T>(k: string, v: T) => state.set(k, v) };
 
   // pixel brief/resolve take the prompt as ARGV (not stdin), so each call is a
   // bounded one-shot. Only `classify --jsonl` supports warm/serve mode.
   const repoRoot = typeof cfg.repoRoot === "string" ? cfg.repoRoot : process.cwd();
-  const active = new Set<any>();
-  effect(() => { for (const p of active) { try { p.kill(); } catch {} } log("[pixel-first] unloaded"); });
-
-  async function runPixel(sub: string, prompt: string, extra: string[]): Promise<any> {
-    const proc = Bun.spawn([pixel, sub, prompt, repoRoot, ...extra, "--json", "--metrics", "off"], { stdout: "pipe", stderr: "pipe" });
-    active.add(proc);
-    const timer = setTimeout(() => { try { proc.kill(); } catch {} }, timeoutMs);
-    timer.unref?.();
-    try {
-      const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      const code = await proc.exited;
-      if (code !== 0) throw new Error(`pixel ${sub} exited ${code}: ${err.slice(0, 120)}`);
-      const start = out.indexOf("{");
-      const end = out.lastIndexOf("}");
-      const parsed = JSON.parse(out.slice(start, end + 1));
-      log(`[pixel-first] ${sub}`, `keys=${Object.keys(parsed).length}`, `briefLen=${String(parsed.brief || "").length}`);
-      return parsed;
-    } finally { clearTimeout(timer); active.delete(proc); }
-  }
+  effect(() => log("[pixel-first] unloaded"));
 
   async function collect(prompt: string) {
     const key = `pixel-first:${textHash(prompt)}`;
-    return memo(key, async () => {
-      const brief = await runPixel("brief", prompt, ["--parts", String(briefParts)]);
-      let resolved: any;
-      if (useResolve && /plan|implement|refactor|build|fix|design/i.test(prompt)) {
-        try { resolved = await runPixel("resolve", prompt, []); } catch (e) { log("[pixel-first] resolve fail-open", String(e).slice(0, 120)); }
-      }
-      return evidencePack(brief, resolved, maxChars);
-    });
+    return memo(key, async () => collectEvidence(prompt, {
+      pixel, repoRoot, timeoutMs, maxChars,
+      enableWeb: cfg.web !== false,
+      enableRecall: cfg.recall !== false,
+      enableGit: cfg.git !== false,
+      enableReview: cfg.review !== false,
+    }, log));
   }
 
   on("request", async (msg: any) => {
