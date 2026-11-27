@@ -2,13 +2,19 @@
  * Harness-agnostic subagent tool detection — no name branching.
  *
  * Different harnesses name the spawn tool differently (`subagent`, `Task`,
- * `spawn_agent`, ...). Instead of a name set, ask ONE bounded Jev decision over
- * the tool's own description + parameter schema from the request body. The
- * schema is the call signature: a spawn tool has a prompt/task field plus
- * optional model/agent fields. The decision is memoised by exact signature;
- * failures fail open to the deterministic name probe, never a guessed tool.
+ * `spawn_agent`, ...). Instead of a name set, ask ONE bounded decision over the
+ * tool's own description + parameter schema from the request body. The decider
+ * is injected by the user-side extension (pixel classify is the intended one);
+ * core owns no decision client. Failures fail open to the deterministic probe.
  */
-import type { DecisionQuestion } from "../decide.js";
+
+/** Generic bounded decision question. No implementation lives in core. */
+export interface DecisionQuestion {
+  text: string;
+  context?: string;
+  labels: string[];
+  criteria?: Record<string, string>;
+}
 
 export interface ToolSignature {
   name: string;

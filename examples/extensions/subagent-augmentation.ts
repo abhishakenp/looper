@@ -5,7 +5,7 @@
  * from the extension dir; it points at the built core package (`bun run build`
  * in /Users/abhi/proj/looper).
  *
- * 1. request  — detect declared subagent tools (semantic via DecideClient when
+ * 1. request  — detect declared subagent tools (semantic via pixel classify when
  *               config.semantic is true, deterministic name probe otherwise),
  *               memoised by tool signature, then append a CONSTANT context
  *               block with safeAppendContext (never touches the cached prefix).
@@ -26,7 +26,7 @@ import {
   safeAppendContext,
   augment,
   WorkerScheduler,
-  DecideClient,
+  WarmProcess,
   type ExecuteContext,
   type JobSettled,
   type LooperSubtask,
@@ -72,16 +72,28 @@ function nextGeneration(): number {
   return G.__looper_subagent_gen as number;
 }
 
-function makeDecider(cfg: Record<string, any>, log: (...a: any[]) => void): DecideClient | undefined {
+/** User-side pixel classify --jsonl decider; core owns no decision client. */
+function makeDecider(cfg: Record<string, any>, log: (...a: any[]) => void): any | undefined {
   if (cfg.semantic !== true) return undefined;
   try {
-    return new DecideClient({
-      preset: cfg.preset || "jev",
-      timeoutMs: Number(cfg.timeoutMs) || 3_000,
-      log: (...a: unknown[]) => log("[subagent-aug:decide]", ...a),
+    const child = new WarmProcess({
+      cmd: cfg.pixel || "pixel",
+      args: ["classify", "--jsonl", "--metrics", "off", "--remote-preset", cfg.preset || "jev"],
+      timeoutMs: Number(cfg.timeoutMs) || 3000,
+      rawLine: true,
+      log: (m) => log("[subagent-aug:pixel]", m),
     });
+    return {
+      async decide(q: any) {
+        const line = await child.request(JSON.stringify(q));
+        const out = JSON.parse(line);
+        if (!out.ok) throw new Error(out.error || "pixel refused");
+        return { winner: out.predicted, probabilities: out.probs || {} };
+      },
+      close() { child.close(); },
+    };
   } catch (e) {
-    log("[subagent-aug] decider unavailable; deterministic detection", String(e).slice(0, 160));
+    log("[subagent-aug] pixel decider unavailable; deterministic detection", String(e).slice(0, 160));
     return undefined;
   }
 }

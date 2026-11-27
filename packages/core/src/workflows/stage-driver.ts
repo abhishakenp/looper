@@ -108,7 +108,7 @@ export function stageSubagentArgs(plan: StagePlan, index: number, requestBody: u
   const brief = plan.briefs[index];
   if (!brief) return null;
   const tools = toolsFromRequest(requestBody);
-  // Semantic detection is done by the caller when a DecideClient is available;
+  // Semantic detection is done by the caller via pixel classify (user-side);
   // here we pick the tool whose schema fits a fresh-context task.
   const tool = tools.find(t => "prompt" in (t.schema?.properties || {}) || "task" in (t.schema?.properties || {}) || "tasks" in (t.schema?.properties || {}));
   if (!tool) return null;
