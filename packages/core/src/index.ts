@@ -26,4 +26,3 @@ export * from "./workflows/liza-wrap.js";
 export * from "./workflows/shim.js";
 export * from "./workflows/tool-driver.js";
 export * from "./workflows/stage-driver.js";
-export * from "./workflows/sse-response.js";
