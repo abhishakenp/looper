@@ -128,10 +128,15 @@ export interface LooperConfig {
 
 /** Canonical defaults, exported so extensions and docs read the same source of truth. */
 export const DEFAULT_LOOPER_CONFIG: Required<Pick<LooperConfig,
-  "readyTimeoutMs" | "caTimeoutMs" | "logLevel" | "interceptMode" | "captureBodies"
+  "readyTimeoutMs" | "caTimeoutMs" | "logLevel" | "interceptMode" | "captureBodies" | "captureScope"
 >> & LooperConfig = {
   traceDir: "~/.looper/traces",
-  captureBodies: false,
+  // Extensions act on request bodies; without capture they see nothing.
+  captureBodies: true,
+  // Harnesses that delegate to a daemon (e.g. `opencode run`) make their LLM
+  // calls from a different PID. Name scope follows the harness, so the plain
+  // `looper <harness> ...` form works without adapting the command.
+  captureScope: "name",
   extensions: [],
   bridgeSocket: "",
   caCert: undefined,
