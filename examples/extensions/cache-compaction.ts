@@ -1,24 +1,32 @@
 /**
  * Tier 1 waste cutters — both triggered by free structural signals, never by
- * prompt keywords and never by a per-turn Jev call.
+ * prompt keywords and never by a per-turn LLM call.
  *
  * 1. Cache-miss compaction. The provider's own `cached_tokens` from the previous
  *    response says the prefix is cold. Compacting at that instant costs nothing:
- *    there is no cached prefix left to break. The compacted shape is anchored in
- *    durable state so every following request reuses the SAME prefix — that is
- *    what lets a new, smaller cache establish.
- * 2. Tool-result hash dedupe. Repeated tool results live after the cache
- *    boundary, so replacing a repeat with a reference to its first occurrence
- *    cannot change the cached prefix.
+ *    there is no cached prefix left to break. A snapshot of the compacted
+ *    messages is anchored in durable state, so every following request reuses
+ *    the SAME prefix — that is what lets a new, smaller cache establish.
  *
- * The compaction ledger is computed (counts, roles, tool names), not prose.
+ *    Fast path (default): fast-jev-compaction scoring every tool call/result
+ *    through `pixel classify` — a ~25k-token fitted state, yes/no keep/drop
+ *    probabilities, and ALL remaining text verbatim. No LLM summarization.
+ *    Fallback: bounded blunt compaction when classify fails or saves too little.
+ *
+ * 2. Tool-result hash dedupe on the tail only, gated on the cache boundary.
  */
 import crypto from "node:crypto";
+import { compact, reductionRatio } from "fast-jev-compaction";
 import { parseBody, detectCacheBoundary } from "looper-core";
+import { PixelClassifyAsker } from "./pixel-classify-asker.js";
+import { toPackageMessages, fromPackageMessages } from "./openai-compact-adapter.js";
 
 export interface CacheUsage { prompt: number; cached: number; ratio: number; ts: number }
 export interface CompactAnchor {
+  kind: "fast" | "blunt";
   ledger: string;
+  messages?: any[];
+  originalCount?: number;
   firstUserHash: string;
   baseline: number;
   keepRecent: number;
@@ -43,7 +51,7 @@ export function usageFrom(body: unknown): CacheUsage | undefined {
     let found: CacheUsage | undefined;
     for (const ch of (b as any).chunks) {
       const u = pick(ch?.usage);
-      if (u) found = u; // the final usage chunk wins
+      if (u) found = u;
     }
     return found;
   }
@@ -59,11 +67,7 @@ export function shouldCompact(usage: CacheUsage | undefined, cfg: Record<string,
   return usage.ratio < missRatio && usage.prompt >= minTokens;
 }
 
-/**
- * Keep the stable prefix (leading system messages, first user message, computed
- * ledger) and the last `keepRecent` messages. Everything else is dropped.
- * The ledger is derived from the dropped messages — no hand-written facts.
- */
+/** Bounded blunt fallback — keeps a stable prefix and the newest messages. */
 export function compactRequest(body: any, keepRecent: number, existing?: CompactAnchor): CompactResult | undefined {
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
   if (msgs.length <= keepRecent + 2) return undefined;
@@ -74,7 +78,6 @@ export function compactRequest(body: any, keepRecent: number, existing?: Compact
   const tail = msgs.slice(-keepRecent);
   const dropped = msgs.length - systems.length - 1 - tail.length;
   if (dropped <= 0) return undefined;
-
   const ledger = existing?.ledger || (() => {
     const roles: Record<string, number> = {};
     const tools: Record<string, number> = {};
@@ -87,11 +90,7 @@ export function compactRequest(body: any, keepRecent: number, existing?: Compact
     }
     return `[looper:compacted dropped=${dropped} roles=${JSON.stringify(roles)} tools=${JSON.stringify(tools)}]`;
   })();
-
-  const out = {
-    ...body,
-    messages: [...systems, firstUser, { role: "system", content: ledger }, ...tail],
-  };
+  const out = { ...body, messages: [...systems, firstUser, { role: "system", content: ledger }, ...tail] };
   return { body: out, stats: { dropped, kept: out.messages.length, ledger } };
 }
 
@@ -117,12 +116,35 @@ export function dedupeToolResults(body: any, fromIndex: number): DedupeResult {
   return { body: { ...body, messages: out }, removed };
 }
 
+/** Score every tool call/result with pixel classify; keep all other text verbatim. */
+export async function fastCompact(body: any, cfg: Record<string, any>, log: (...a: any[]) => void): Promise<{ body: any; reduction: number; stats: any } | undefined> {
+  const packed = toPackageMessages(body.messages);
+  const asker = cfg.asker || new PixelClassifyAsker({
+    pixel: cfg.pixel || process.env.PIXEL_BIN || "pixel",
+    remotePreset: cfg.classifyPreset,
+    timeoutMs: Number(cfg.classifyTimeoutMs) || 90_000,
+    concurrency: Number(cfg.classifyConcurrency) || 4,
+    log,
+  });
+  const result = await compact(packed.messages, asker, {
+    keepThreshold: Number(cfg.keepThreshold ?? 0.5),
+    preserveRecentMessages: Number(cfg.preserveRecentMessages ?? 6),
+    maxStateTokens: Number(cfg.maxStateTokens ?? 25_000),
+    maxRequestTokens: Number(cfg.maxRequestTokens ?? 30_000),
+    truncateHeadChars: Number(cfg.truncateHeadChars ?? 300),
+  });
+  const reduction = reductionRatio(result);
+  if (reduction < Number(cfg.minReduction ?? 0.1)) return undefined;
+  return { body: { ...body, messages: fromPackageMessages(packed, result.messages) }, reduction, stats: result.stats };
+}
+
 export default function cacheCompaction({ on, log, state, config, effect }: any) {
   const cfg: Record<string, any> = config || {};
   if (cfg.enabled === false) return;
   const keepRecent = Number(cfg.keepRecent ?? 20);
   const dedupe = cfg.dedupeToolResults !== false;
   const compactEnabled = cfg.compact !== false;
+  const useFast = cfg.fast !== false;
   effect(() => log("[cache-compaction] unloaded"));
 
   const sessionKey = (msg: any) => {
@@ -148,39 +170,60 @@ export default function cacheCompaction({ on, log, state, config, effect }: any)
       if (!body || body.__sse || !Array.isArray(body.messages)) return { action: "pass" };
       const key = sessionKey(msg);
       const usage: CacheUsage | undefined = await state.get(key + ":usage");
-      const anchor: CompactAnchor | undefined = await state.get(key + ":anchor");
+      let anchor: CompactAnchor | undefined = await state.get(key + ":anchor");
 
-      let next = body;
-      // Re-anchor only on a NEW collapse substantially larger than the last one.
-      if (compactEnabled && shouldCompact(usage, cfg) && (!anchor || usage.prompt > anchor.baseline * 2)) {
-        const c = compactRequest(body, keepRecent);
-        if (c) {
-          next = c.body;
-          await state.set(key + ":anchor", {
-            ledger: c.stats.ledger,
-            firstUserHash: sha(String(body.messages.find((m: any) => m?.role === "user")?.content || "")),
-            baseline: usage.prompt,
-            keepRecent,
-            dropped: c.stats.dropped,
-            at: Date.now(),
-          } as CompactAnchor);
-          log("[cache-compaction] compacted", `dropped=${c.stats.dropped}`, `prompt=${usage.prompt}`, `ratio=${usage.ratio.toFixed(3)}`);
-        }
-      } else if (compactEnabled && anchor) {
-        const c = compactRequest(body, keepRecent, anchor);
-        if (c) next = c.body;
+      // A shorter history means a new task/session — drop the stale anchor.
+      if (anchor && body.messages.length < (anchor.originalCount ?? 0)) {
+        await state.set(key + ":anchor", undefined);
+        anchor = undefined;
       }
 
-      // Dedupe only after the retained prefix — a cache miss makes this free too.
+      let next = body;
+      if (compactEnabled && shouldCompact(usage, cfg) && (!anchor || usage.prompt > anchor.baseline * 2)) {
+        let made = false;
+        if (useFast) {
+          try {
+            const f = await fastCompact(body, cfg, log);
+            if (f) {
+              next = f.body;
+              await state.set(key + ":anchor", {
+                kind: "fast", messages: f.body.messages, originalCount: body.messages.length,
+                firstUserHash: sha(String(body.messages.find((m: any) => m?.role === "user")?.content || "")),
+                baseline: usage.prompt, keepRecent, dropped: body.messages.length - f.body.messages.length, at: Date.now(),
+              } as CompactAnchor);
+              log("[cache-compaction] fast compacted", `reduction=${f.reduction.toFixed(3)}`, `requests=${f.stats.requests}`, `stateTokens=${f.stats.stateTokens}`);
+              made = true;
+            }
+          } catch (e) { log("[cache-compaction] fast compact failed, using blunt fallback", String(e).slice(0, 200)); }
+        }
+        if (!made) {
+          const c = compactRequest(body, keepRecent);
+          if (c) {
+            next = c.body;
+            await state.set(key + ":anchor", {
+              kind: "blunt", ledger: c.stats.ledger,
+              firstUserHash: sha(String(body.messages.find((m: any) => m?.role === "user")?.content || "")),
+              baseline: usage.prompt, keepRecent, dropped: c.stats.dropped, at: Date.now(),
+            } as CompactAnchor);
+            log("[cache-compaction] blunt compacted", `dropped=${c.stats.dropped}`, `prompt=${usage.prompt}`);
+          }
+        }
+      } else if (compactEnabled && anchor?.kind === "blunt") {
+        const c = compactRequest(body, keepRecent, anchor);
+        if (c) next = c.body;
+      } else if (compactEnabled && anchor?.kind === "fast" && anchor.messages && anchor.originalCount !== undefined) {
+        // Reuse the compacted prefix verbatim; append only NEW harness messages.
+        const tail = body.messages.slice(anchor.originalCount);
+        next = { ...body, messages: [...anchor.messages, ...tail] };
+      }
+
       if (dedupe) {
-        // Everything before the ledger is the stable prefix; dedupe only after it.
         const ledgerIdx = Array.isArray(next.messages)
           ? next.messages.findIndex((m: any) => typeof m?.content === "string" && m.content.startsWith("[looper:compacted"))
           : -1;
-        // Without an anchor, never touch the provider's cached prefix.
         const boundary = ledgerIdx >= 0
           ? ledgerIdx + 1
-          : detectCacheBoundary(next).boundaryIndex;
+          : (anchor?.kind === "fast" && anchor.messages ? anchor.messages.length : detectCacheBoundary(next).boundaryIndex);
         const d = dedupeToolResults(next, boundary);
         if (d.removed) {
           next = d.body;

@@ -9,7 +9,7 @@ import path from "node:path";
 import { HookRegistry } from "../packages/core/src/hooks.js";
 import { FlowStore } from "../packages/core/src/flow.js";
 import { DurableState } from "../packages/core/src/state.js";
-import cacheCompaction, { usageFrom } from "../examples/extensions/cache-compaction.js";
+import cacheCompaction, { usageFrom, fastCompact } from "../examples/extensions/cache-compaction.js";
 
 const TRACE = "/Users/abhi/.looper/traces/s_1795464246631_dv8u3s.ndjson";
 const SESSION = "ses_e0b840ff1ffe7hJKJ1ERFDSTb6";
@@ -54,7 +54,8 @@ async function main() {
     on: (t: any, fn: any, n?: string) => { const d = hooks.on(t, fn, n || "cache-compaction.ts"); disposers.push(d); return d; },
     log: () => {},
     state: durable as any,
-    config: { enabled: true, missRatio: 0.25, minPromptTokens: 20000, keepRecent: 20 },
+    // Deterministic replay of the blunt path; the fast path needs a classify engine.
+    config: { enabled: true, missRatio: 0.25, minPromptTokens: 20000, keepRecent: 20, fast: false },
     effect: (d: any) => disposers.push(d),
   } as any);
 
@@ -98,7 +99,38 @@ async function main() {
   } as any);
   const dHit = hit ? await ctrlHooks.dispatch(msg(hit, "request") as any) : null;
 
+  // Fast path on the same real request with a deterministic stand-in asker
+  // (the real classify engine is 402-blocked on every configured preset).
+  const fakeAsker: any = {
+    ask: async (_state: any, questions: Record<string, any>) => {
+      const answers: Record<string, any> = {};
+      for (const id of Object.keys(questions)) {
+        answers[id] = { type: "noul", noul: id.startsWith("call_") ? 0.95 : 0.05 };
+      }
+      return { answers };
+    },
+  };
+  const fast = await fastCompact(first.body, { asker: fakeAsker, preserveRecentMessages: 6 }, () => {});
+  const realText = first.body.messages
+    .filter((m: any) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
+    .map((m: any) => m.content);
+  const fastText = fast?.body.messages
+    .filter((m: any) => (m.role === "user" || m.role === "assistant" || m.role === "system") && typeof m.content === "string" && m.content.trim())
+    .map((m: any) => m.content) || [];
+  const preserved = realText.filter(t => fastText.some(x => x.includes(t))).length;
+
   console.log(JSON.stringify({
+    fast_path_replay: fast ? {
+      reduction: Number(fast.reduction.toFixed(3)),
+      chars_before: JSON.stringify(first.body.messages).length,
+      chars_after: JSON.stringify(fast.body.messages).length,
+      messages_before: first.body.messages.length,
+      messages_after: fast.body.messages.length,
+      text_messages_preserved: `${preserved}/${realText.length}`,
+      classify_requests: fast.stats.requests,
+      fitted_state_tokens: fast.stats.stateTokens,
+      decisions: { kept: fast.stats.kept, results_dropped: fast.stats.resultsDropped, calls_dropped: fast.stats.callsDropped, pinned: fast.stats.pinned },
+    } : "no reduction",
     real_miss: { id: missId, prompt: 226539, cached: 2048, messages: missReq.body.messages.length },
     first_following_request: {
       id: first.id,
