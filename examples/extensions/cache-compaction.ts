@@ -121,7 +121,7 @@ export async function fastCompact(body: any, cfg: Record<string, any>, log: (...
   const packed = toPackageMessages(body.messages);
   const asker = cfg.asker || new PixelClassifyAsker({
     pixel: cfg.pixel || process.env.PIXEL_BIN || "pixel",
-    remotePreset: cfg.classifyPreset,
+    remotePreset: cfg.classifyPreset ?? "jev",
     timeoutMs: Number(cfg.classifyTimeoutMs) || 90_000,
     concurrency: Number(cfg.classifyConcurrency) || 4,
     log,
