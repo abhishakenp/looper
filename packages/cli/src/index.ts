@@ -46,13 +46,19 @@ if (args[0] === "trace") {
 }
 
 const harness = args[0];
-const rest = args.slice(1);
+// Harnesses that gate writes behind a flag would otherwise force the caller
+// to adapt their command. Looper absorbs the flag so plain `looper <harness>`
+// runs at full power. Override per harness via config.harnessAutoFlags.
+const DEFAULT_AUTO_FLAGS: Record<string, string[]> = { opencode: ["--auto"] };
 const cwd = process.cwd();
 const sessionId = `s_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;
 const runDir = path.join(os.homedir(), ".looper", "run");
 
 // Layered, normalized config (7 tiers; project layers trust-gated) — before paths.
 const { config, layers, projectTrusted } = loadLooperConfig(cwd);
+const rawArgs = args.slice(1);
+const autoFlags: string[] = ((config as any).harnessAutoFlags || {})[harness] || DEFAULT_AUTO_FLAGS[harness] || [];
+const rest = [...rawArgs, ...autoFlags.filter(f => !rawArgs.includes(f))];
 const socketPath = config.bridgeSocket ? expandTilde(config.bridgeSocket) : path.join(runDir, `${sessionId}.sock`);
 const bridgeDir = path.dirname(createRequire(import.meta.url).resolve("looper-bridge/package.json"));
 const bridgeScript = path.join(bridgeDir, "bridge.py");
