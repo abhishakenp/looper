@@ -68,6 +68,10 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
     try {
       const body = parseBody(msg?.req?.body);
       if (!body || body.__sse || !Array.isArray(body.messages)) return { action: "pass" };
+      // prompt-submit semantics: only the turn that ends in a user message.
+      // Tool-result turns belong to cache-compaction, not to the brief.
+      const last = body.messages[body.messages.length - 1];
+      if (last?.role !== "user") return { action: "pass" };
       const prompt = lastPrompt(body);
       if (!prompt || prompt.trim().length < 4) return { action: "pass" };
 
