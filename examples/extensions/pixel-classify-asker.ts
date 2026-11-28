@@ -17,13 +17,15 @@ export class PixelClassifyAsker implements JevAsker {
   private timeoutMs: number;
   private concurrency: number;
   private preset?: string;
+  private resultHeads: Map<string, string>;
   private log: (...a: any[]) => void;
 
-  constructor(o: { pixel?: string; timeoutMs?: number; concurrency?: number; remotePreset?: string; log?: (...a: any[]) => void } = {}) {
+  constructor(o: { pixel?: string; timeoutMs?: number; concurrency?: number; remotePreset?: string; resultHeads?: Map<string, string>; log?: (...a: any[]) => void } = {}) {
     this.pixel = o.pixel || process.env.PIXEL_BIN || "pixel";
     this.timeoutMs = o.timeoutMs || 90_000;
     this.concurrency = o.concurrency || 4;
     this.preset = o.remotePreset;
+    this.resultHeads = o.resultHeads || new Map();
     this.log = o.log || (() => {});
   }
 
@@ -61,7 +63,11 @@ export class PixelClassifyAsker implements JevAsker {
   }
 
   async ask(state: JevState, questions: JevQuestions): Promise<JevResponse> {
-    const text = this.stateText(state);
+    // Measured: passing the fitted history as `text` and the question as
+    // `--context` made Jev answer ~0.01 for every question (all calls dropped,
+    // including results still quoted by later turns). pixel classify judges the
+    // `text`; so the QUESTION must be in the state, with the rubric in context.
+    const history = this.stateText(state);
     const entries = Object.entries(questions);
     const answers: Record<string, any> = {};
     let next = 0;
@@ -70,8 +76,23 @@ export class PixelClassifyAsker implements JevAsker {
         const [id, q] = entries[next++];
         try {
           if (q.type !== "noul") throw new Error(`unsupported question type ${q.type}`);
-          const criteria = { yes: q.criteria?.true ?? null, no: q.criteria?.false ?? null };
-          const r = await this.classify(text, `${asText(q.instructions)} Answer yes or no.`, criteria);
+          // fast-jev-compaction's Jev asker uses native noul probabilities and
+          // sends no criteria. pixel classify is label-based: without a rubric
+          // it returned near-zero for `yes` on every question (measured: median
+          // 0.03, max 0.33) and dropped results still referenced later. Supply
+          // the missing rubric explicitly.
+          const criteria: Record<string, string | null> = q.criteria?.true || q.criteria?.false
+            ? { yes: q.criteria.true ?? "the statement is true", no: q.criteria.false ?? "the statement is false" }
+            : { yes: "Yes — the statement is true; keep this information", no: "No — the statement is false; it is safe to discard" };
+          const question = asText(q.instructions);
+          // fitState replaces tool outputs with "ok, N chars (omitted)". For
+          // result questions that hides the very evidence needed to judge.
+          // Add a bounded excerpt for THIS call only — a few hundred chars,
+          // not the full history.
+          const callId = id.match(/^(?:call|result)_(t\d+)$/)?.[1];
+          const excerpt = callId && this.resultHeads.get(callId);
+          const text = excerpt ? `${question}\n\nresult excerpt (${callId}):\n${excerpt}\n\n${history}` : `${question}\n\n${history}`;
+          const r = await this.classify(text, "Judge whether the statement at the top is true using the history below. Answer yes or no.", criteria);
           answers[id] = { type: "noul", noul: r.probs.yes ?? (r.predicted === "yes" ? 1 : 0) };
         } catch (e) {
           this.log("[pixel-classify-asker] question failed", id, String(e).slice(0, 160));
