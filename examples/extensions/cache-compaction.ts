@@ -16,7 +16,7 @@
  * 2. Tool-result hash dedupe on the tail only, gated on the cache boundary.
  */
 import crypto from "node:crypto";
-import { compact, reductionRatio } from "fast-jev-compaction";
+import { compact, collectToolCalls, reductionRatio } from "fast-jev-compaction";
 import { parseBody, detectCacheBoundary } from "looper-core";
 import { PixelClassifyAsker } from "./pixel-classify-asker.js";
 import { toPackageMessages, fromPackageMessages } from "./openai-compact-adapter.js";
@@ -119,11 +119,17 @@ export function dedupeToolResults(body: any, fromIndex: number): DedupeResult {
 /** Score every tool call/result with pixel classify; keep all other text verbatim. */
 export async function fastCompact(body: any, cfg: Record<string, any>, log: (...a: any[]) => void): Promise<{ body: any; reduction: number; stats: any } | undefined> {
   const packed = toPackageMessages(body.messages);
+  const resultHeads = new Map<string, string>();
+  for (const c of collectToolCalls(packed.messages, Number(cfg.preserveRecentMessages ?? 6))) {
+    const msg = body.messages.find((m: any) => m?.role === "tool" && m.tool_call_id === c.tool_use_id);
+    if (msg) resultHeads.set(c.id, String(msg.content || "").slice(0, Number(cfg.resultExcerptChars ?? 300)));
+  }
   const asker = cfg.asker || new PixelClassifyAsker({
     pixel: cfg.pixel || process.env.PIXEL_BIN || "pixel",
     remotePreset: cfg.classifyPreset ?? "jev",
     timeoutMs: Number(cfg.classifyTimeoutMs) || 90_000,
     concurrency: Number(cfg.classifyConcurrency) || 4,
+    resultHeads,
     log,
   });
   const result = await compact(packed.messages, asker, {
