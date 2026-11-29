@@ -130,7 +130,34 @@ export function normalizeConfig(input: Record<string, any>): LooperConfig {
     },
     extensionsConfig: (m.extensionsConfig && typeof m.extensionsConfig === "object" && !Array.isArray(m.extensionsConfig))
       ? m.extensionsConfig : {},
+    harnessServer: normalizeHarnessServer(m.harnessServer, d.harnessServer),
   };
+}
+
+/** Keep only well-formed per-harness server specs; a bad spec never crashes boot. */
+function normalizeHarnessServer(input: unknown, fallback: Record<string, any> | undefined): Record<string, any> {
+  const out: Record<string, any> = {};
+  const src = (input && typeof input === "object" && !Array.isArray(input)) ? input as Record<string, any> : {};
+  for (const [name, spec] of Object.entries(src)) {
+    const s = spec as Record<string, any> | undefined;
+    if (!s || typeof s !== "object") continue;
+    const serve = strList(s.serve, []);
+    const connectFlag = str(s.connectFlag, "");
+    const connectUrl = str(s.connectUrl, "");
+    const trigger = str(s.trigger, "");
+    if (!serve.length || !connectFlag || !connectUrl || !trigger) continue;
+    const auth = strList(s.authEnv, []);
+    out[name] = {
+      serve,
+      connectFlag,
+      connectUrl,
+      trigger,
+      ...(auth.length === 2 ? { authEnv: [auth[0], auth[1]] } : {}),
+    };
+  }
+  // Fall back to defaults for any harness the user did not override.
+  if (fallback) for (const [name, spec] of Object.entries(fallback)) if (!(name in out)) out[name] = spec;
+  return out;
 }
 
 function envOverrides(env: Record<string, string | undefined>): Record<string, unknown> {

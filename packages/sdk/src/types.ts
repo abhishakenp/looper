@@ -103,6 +103,27 @@ export interface LooperConfig {
   reload?: { debounceMs?: number; disposeGraceMs?: number; pollMs?: number };
   /** Per-extension config, namespaced by extension name (file stem). */
   extensionsConfig?: Record<string, unknown>;
+  /**
+   * Per-harness "client talks to a server" spec. A harness like `opencode` has a
+   * thin client (`run`) that delegates the real work — and the LLM call — to a
+   * background `serve` daemon. Wrapping only the client captures nothing, because
+   * the daemon makes the request outside the proxy. When a spec matches, looper
+   * starts the server itself (proxied), then runs the client against it with
+   * `connectFlag connectUrl`, so the LLM traffic flows through a process looper
+   * controls. Generic: looper learns nothing harness-specific; it reads the spec.
+   */
+  harnessServer?: Record<string, {
+    /** Args to start the server. `<port>` is replaced with the chosen free port. */
+    serve: string[];
+    /** Client flag that points at the server, e.g. "--server". */
+    connectFlag: string;
+    /** Server URL template; `<port>` is replaced. e.g. "http://127.0.0.1:<port>". */
+    connectUrl: string;
+    /** Subcommand that needs the server, e.g. "run". */
+    trigger: string;
+    /** [serverEnvName, clientEnvName]: one per-run secret is minted and set on both. */
+    authEnv?: [string, string];
+  }>;
 }
 
 /** Canonical defaults, exported so extensions and docs read the same source of truth. */
@@ -141,6 +162,18 @@ export const DEFAULT_LOOPER_CONFIG: Required<Pick<LooperConfig,
   security: { credentialPaths: ["~/.ssh", "~/.aws", "~/.config/gh", "~/.mitmproxy"], writableRoots: [], trustProjectConfig: false },
   reload: { debounceMs: 200, disposeGraceMs: 5_000, pollMs: 2_000 },
   extensionsConfig: {},
+  // Harnesses whose client delegates to a background server (the LLM call happens
+  // there, outside a client-only proxy). looper starts the server proxied and
+  // points the client at it. opencode: `run` → `serve` + `--server`.
+  harnessServer: {
+    opencode: {
+      serve: ["serve", "--hostname", "127.0.0.1", "--port", "<port>"],
+      connectFlag: "--server",
+      connectUrl: "http://127.0.0.1:<port>",
+      trigger: "run",
+      authEnv: ["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"],
+    },
+  },
 };
 
 export interface HoldHandle {
