@@ -81,11 +81,14 @@ export function briefText(raw: string): string {
 
 /**
  * The prompt the user typed: the last non-empty text block of the last user
- * message. Harnesses put system reminders in earlier blocks of that message;
- * tool-result turns have no text block, so they yield "".
+ * message. Harnesses put system reminders in earlier blocks of that message.
+ * A tool-result turn is not a prompt, even though its user message still carries
+ * reminder text: it yields "". Injecting there re-sent the brief every tool round
+ * and stalled the run (captured: 2 injections, 3 tool calls, then hang).
  */
 export const lastPrompt = (body: any): string => {
   const user = [...(Array.isArray(body?.messages) ? body.messages : [])].reverse().find((m: any) => m?.role === "user");
+  if (Array.isArray(user?.content) && user.content.some((p: any) => p?.type === "tool_result")) return "";
   const texts: string[] = typeof user?.content === "string"
     ? [user.content]
     : (Array.isArray(user?.content) ? user.content : []).map((p: any) => p?.text);
@@ -109,6 +112,9 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
   const run = (args: string[]) => execFileSync(pixel, args, {
     encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 4 * 1024 * 1024,
   });
+  // One brief per prompt. The harness never stores what the proxy injected, so the
+  // prompt re-appears in later requests of the same turn; the tag check can't see it.
+  const briefed = new Set<string>();
 
   on("request", async (msg: any) => {
     try {
@@ -116,7 +122,7 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
       if (!body || body.__sse || !Array.isArray(body.messages)) return { action: "pass" };
       // prompt-submit semantics: a turn that carries typed text. Tool-result turns have none.
       const prompt = lastPrompt(body);
-      if (!prompt || prompt.trim().length < 4) return { action: "pass" };
+      if (!prompt || prompt.trim().length < 4 || briefed.has(prompt)) return { action: "pass" };
 
       const plan = parseHook(run(["looper-hook", "--event", "prompt-submit", "--json", "--metrics", "off"]));
       if (!plan) return { action: "pass" };
@@ -132,6 +138,7 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
       const block = `${tag}\n${context}\n</looper:${BRIEF_KEY}>`;
       const candidate = { ...body, messages: [...body.messages, briefMessage(cfg.role ?? "user", block)] };
       if (!verifyCacheSafe(detectCacheBoundary(body), candidate)) return { action: "pass" };
+      briefed.add(prompt);
       log("[pixel-brief-inject] injected", `role=${cfg.role ?? "user"}`, `chars=${context.length}`);
       return { action: "mutate", request: { body: JSON.stringify(candidate) } } as any;
     } catch (e) {
