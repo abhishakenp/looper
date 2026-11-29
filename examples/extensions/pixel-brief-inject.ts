@@ -8,7 +8,7 @@
  * shown above" — AFTER the cache boundary. No hand-rolled source supply.
  */
 import { execFileSync } from "node:child_process";
-import { parseBody, safeAppendContext } from "looper-core";
+import { parseBody, detectCacheBoundary, verifyCacheSafe } from "looper-core";
 
 export const BRIEF_KEY = "pixel-brief";
 
@@ -79,17 +79,25 @@ export function briefText(raw: string): string {
   } catch { return "" }
 }
 
-export function lastPrompt(body: any): string {
-  const msgs = Array.isArray(body?.messages) ? body.messages : [];
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i]?.role === "user") {
-      const c = msgs[i].content;
-      if (typeof c === "string") return c;
-      if (Array.isArray(c)) return c.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join(" ");
-    }
-  }
-  return "";
-}
+/**
+ * The prompt the user typed: the last non-empty text block of the last user
+ * message. Harnesses put system reminders in earlier blocks of that message;
+ * tool-result turns have no text block, so they yield "".
+ */
+export const lastPrompt = (body: any): string => {
+  const user = [...(Array.isArray(body?.messages) ? body.messages : [])].reverse().find((m: any) => m?.role === "user");
+  const texts: string[] = typeof user?.content === "string"
+    ? [user.content]
+    : (Array.isArray(user?.content) ? user.content : []).map((p: any) => p?.text);
+  return texts.filter((t): t is string => typeof t === "string" && t.trim().length > 0).at(-1) ?? "";
+};
+
+/**
+ * The injected brief as a NEW trailing message. Appending a message never changes
+ * the cached prefix, so the cache check holds for any role/format; the role is
+ * config (`cfg.role`), tested rather than assumed.
+ */
+export const briefMessage = (role: string, text: string) => ({ role, content: [{ type: "text", text }] });
 
 export default function pixelBriefInject({ on, log, config, effect }: any) {
   const cfg: Record<string, any> = config || {};
@@ -106,10 +114,7 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
     try {
       const body = parseBody(msg?.req?.body);
       if (!body || body.__sse || !Array.isArray(body.messages)) return { action: "pass" };
-      // prompt-submit semantics: only the turn that ends in a user message.
-      // Tool-result turns belong to cache-compaction, not to the brief.
-      const last = body.messages[body.messages.length - 1];
-      if (last?.role !== "user") return { action: "pass" };
+      // prompt-submit semantics: a turn that carries typed text. Tool-result turns have none.
       const prompt = lastPrompt(body);
       if (!prompt || prompt.trim().length < 4) return { action: "pass" };
 
@@ -120,15 +125,15 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
       const brief = briefText(run(args));
       if (!brief) return { action: "pass" };
 
-      const seen = {
-        get: async <T>(k: string) => undefined as T | undefined,
-        set: async <T>(_k: string, _v: T) => {},
-      };
       const spans = spanPacks(prompt, run);
       const context = spans ? `${brief}\n\n${spans}` : brief;
-      const r = await safeAppendContext({ body, context, key: BRIEF_KEY, seen } as any);
-      if (r.injected) log("[pixel-brief-inject] injected", `chars=${brief.length}`, `boundary=${r.boundary.boundaryIndex}`, `safe=${r.safe}`);
-      return r.decision;
+      const tag = `<looper:${BRIEF_KEY}>`;
+      if (JSON.stringify(body.messages).includes(tag)) return { action: "pass" };
+      const block = `${tag}\n${context}\n</looper:${BRIEF_KEY}>`;
+      const candidate = { ...body, messages: [...body.messages, briefMessage(cfg.role ?? "user", block)] };
+      if (!verifyCacheSafe(detectCacheBoundary(body), candidate)) return { action: "pass" };
+      log("[pixel-brief-inject] injected", `role=${cfg.role ?? "user"}`, `chars=${context.length}`);
+      return { action: "mutate", request: { body: JSON.stringify(candidate) } } as any;
     } catch (e) {
       log("[pixel-brief-inject] fail-open", String(e).slice(0, 180));
       return { action: "pass" };
