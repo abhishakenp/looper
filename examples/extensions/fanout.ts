@@ -44,6 +44,9 @@ function nextGeneration(): number {
 
 export default function fanout({ on, log, proc, state, effect, config, wake }: any) {
   const cfg: Record<string, any> = config || {};
+  // Off unless explicitly enabled. Building the scheduler when disabled left the
+  // process alive after the harness finished (3 of 4 runs hung until timeout).
+  if (cfg.enabled !== true) return;
   const handles = new Set<any>();
   const scheduler = new WorkerScheduler({
     maxParallel: Number(cfg.maxParallel) || 24,
