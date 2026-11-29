@@ -3,7 +3,7 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import { createRequire } from "node:module";
-import { BridgeServer, FlowStore, HookRegistry, spawnProxied, resolveHarnessBinary, DurableState, DurableControlPlane, MemoStore, WakeBus, stateRoot, expandTilde, loadConfig as loadLooperConfig } from "looper-core";
+import { BridgeServer, FlowStore, HookRegistry, spawnProxied, spawnServerHarness, resolveHarnessBinary, DurableState, DurableControlPlane, MemoStore, WakeBus, stateRoot, expandTilde, loadConfig as loadLooperConfig } from "looper-core";
 import { safeAppendContext } from "looper-core";
 import type { BridgeInbound, Decision, HookFn, HookType } from "looper-sdk";
 
@@ -379,24 +379,44 @@ const poll = setInterval(() => {
 poll.unref?.();
 watchDisposers.push(() => clearInterval(poll));
 
-const handle = await spawnProxied({
-  harness,
-  args: rest,
-  cwd,
-  bridgeScript,
-  socketPath,
-  intercept: path.basename(resolveHarnessBinary(harness)),
-  caCert: config.caCert,
-  mitmdump: config.mitmdump,
-  readyTimeoutMs: config.readyTimeoutMs,
-  caTimeoutMs: config.caTimeoutMs,
-  killGraceMs: config.fanout?.killGraceMs,
-  interceptMode: config.interceptMode,
-  proxyPort: config.proxyPort,
-  captureBodies: config.captureBodies,
-  captureScope: config.captureScope,
-  log: logDebug,
-});
+// A harness whose subcommand delegates to a background server is run through the
+// server harness (server proxied, client pointed at it). Otherwise plain proxying.
+const serverSpec = config.harnessServer?.[harness];
+const handle = serverSpec && rest[0] === serverSpec.trigger
+  ? await spawnServerHarness({
+    harness,
+    spec: serverSpec,
+    clientArgs: rest.slice(1),
+    cwd,
+    bridgeScript,
+    socketPath,
+    caCert: config.caCert,
+    mitmdump: config.mitmdump,
+    proxyPort: config.proxyPort,
+    captureBodies: config.captureBodies,
+    readyTimeoutMs: config.readyTimeoutMs,
+    caTimeoutMs: config.caTimeoutMs,
+    killGraceMs: config.fanout?.killGraceMs,
+    log: logDebug,
+  })
+  : await spawnProxied({
+    harness,
+    args: rest,
+    cwd,
+    bridgeScript,
+    socketPath,
+    intercept: path.basename(resolveHarnessBinary(harness)),
+    caCert: config.caCert,
+    mitmdump: config.mitmdump,
+    readyTimeoutMs: config.readyTimeoutMs,
+    caTimeoutMs: config.caTimeoutMs,
+    killGraceMs: config.fanout?.killGraceMs,
+    interceptMode: config.interceptMode,
+    proxyPort: config.proxyPort,
+    captureBodies: config.captureBodies,
+    captureScope: config.captureScope,
+    log: logDebug,
+  });
 
 const cleanup = async () => {
   try { handle.kill("SIGTERM", config.fanout?.killGraceMs ?? 2_000); } catch {}
