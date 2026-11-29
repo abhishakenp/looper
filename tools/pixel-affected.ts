@@ -94,19 +94,49 @@ export const changedFiles = (root: string): { ts: string[]; other: string[] } =>
   };
 };
 
+/** Workspace package name -> the names of workspace packages it depends on. */
+export const workspaceDeps = (root: string, pkgs: Map<string, string>): Map<string, string[]> => {
+  const names = new Set(pkgs.keys());
+  const deps = new Map<string, string[]>();
+  for (const [name, entry] of pkgs) {
+    const pj = path.join(path.dirname(path.dirname(entry)), "package.json");
+    const json = JSON.parse(fs.readFileSync(pj, "utf8"));
+    const all = { ...(json.dependencies ?? {}), ...(json.devDependencies ?? {}), ...(json.peerDependencies ?? {}) };
+    deps.set(name, Object.keys(all).filter(d => names.has(d) && d !== name));
+  }
+  return deps;
+};
+
+/** Packages that depend, directly or transitively, on any of `seeds` (seeds included). */
+export const dependentsClosure = (seeds: string[], deps: Map<string, string[]>): string[] => {
+  const out = new Set(seeds);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const [name, ds] of deps) if (!out.has(name) && ds.some(d => out.has(d))) { out.add(name); grew = true; }
+  }
+  return [...out].sort();
+};
+
 export const affected = (root: string) => {
   const pkgs = workspacePackages(root);
   const changed = changedFiles(root);
   const changedSet = new Set(changed.ts);
   const tests = testFiles(root);
   const affectedTests = tests.filter(t => [...closure(t, pkgs)].some(f => changedSet.has(f)));
-  const changedPkgs = [...pkgs.entries()].filter(([, entry]) => [...changedSet].some(f => f.startsWith(path.dirname(path.dirname(entry)) + "/"))).map(([name]) => name);
+  // A package is changed when one of its TypeScript files changed (its src/ or any sibling file).
+  const pkgDir = (entry: string) => path.dirname(path.dirname(entry)) + "/";
+  const changedPkgs = [...pkgs.entries()].filter(([, entry]) => [...changedSet].some(f => f.startsWith(pkgDir(entry)))).map(([name]) => name);
+  const deps = workspaceDeps(root, pkgs);
+  const typecheckPkgs = dependentsClosure(changedPkgs, deps);
   return {
     method: "import-closure (TypeScript AST, workspace packages resolved by package.json name)",
     changed_ts: changed.ts.map(f => path.relative(root, f)),
     changed_other: changed.other,
     affected_tests: affectedTests.map(f => path.relative(root, f)),
     affected_packages: changedPkgs,
+    typecheck_packages: typecheckPkgs,
+    typecheck_projects: typecheckPkgs.map(p => path.relative(root, path.join(pkgDir(pkgs.get(p)!), "tsconfig.json"))).filter(p => fs.existsSync(path.join(root, p))),
     tests_total: tests.length,
   };
 };

@@ -115,6 +115,21 @@ export const retrievalPack = async (prompt: string, run: Run, git: (args: string
   return parts.length ? `[PIXEL:RETRIEVAL] uniform retrieval for this prompt\n\n${parts.join("\n\n")}` : "";
 };
 
+/**
+ * Past-conversation memory: `pixel recall context` over every indexed transcript on the
+ * machine, token-budgeted (1000 tokens = about 4 KB measured). Credential-shaped strings
+ * are masked before anything reaches the model.
+ */
+export const MEMORY_BUDGET_TOKENS = 1000;
+export const redactSecrets = (s: string): string =>
+  s
+    .replace(/(sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|oat01-[A-Za-z0-9_-]{8,})/g, "<redacted>")
+    .replace(/(--?(?:token|password|secret|key|api[-_]?key)[=\s]+)\S+/gi, "$1<redacted>");
+export const memoryPack = async (prompt: string, run: Run): Promise<string> => {
+  const out = redactSecrets((await run(["recall", "context", prompt, "--budget", String(MEMORY_BUDGET_TOKENS)])).trimEnd());
+  return out ? `[PIXEL:MEMORY] past conversations relevant to this prompt (machine-wide, budgeted)\n${out}` : "";
+};
+
 export interface HookPlan { actions: Array<{ type: string; args: string[] }>; injected?: string }
 
 /** Parse the pure-local looper-hook response. */
@@ -202,13 +217,14 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
     // misses it. That happens under concurrent load (measured 0/10 with three other
     // pixel calls running; 10/10 alone). So the brief is optional, and the parts with
     // no deadline (spans, retrieval, history, git) carry the block.
-    const [brief, spans, retrieval] = await Promise.all([
+    const [brief, spans, retrieval, memory] = await Promise.all([
       run(args).then(briefText).catch(() => ""),
       spanPacks(prompt, run),
       cfg.retrieval === false ? Promise.resolve("") : retrievalPack(prompt, runSlow, git),
+      cfg.memory === false ? Promise.resolve("") : memoryPack(prompt, runSlow).catch(() => ""),
     ]);
-    if (!brief) log("[pixel-brief-inject] brief null (deadline)", `spans=${spans.length}`, `retrieval=${retrieval.length}`);
-    const context = [brief, spans, retrieval].filter(Boolean).join("\n\n");
+    if (!brief) log("[pixel-brief-inject] brief null (deadline)", `spans=${spans.length}`, `retrieval=${retrieval.length}`, `memory=${memory.length}`);
+    const context = [brief, spans, retrieval, memory].filter(Boolean).join("\n\n");
     if (!context) { log("[pixel-brief-inject] no context from pixel", `prompt=${prompt.slice(0, 40)}`); return undefined; }
     return turnBlock(context, prompt);
   };
