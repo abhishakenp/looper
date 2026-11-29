@@ -136,7 +136,11 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
       const tag = `<looper:${BRIEF_KEY}>`;
       if (JSON.stringify(body.messages).includes(tag)) return { action: "pass" };
       const block = `${tag}\n${context}\n</looper:${BRIEF_KEY}>`;
-      const candidate = { ...body, messages: [...body.messages, briefMessage(cfg.role ?? "user", block)] };
+      // The API rejects a system message that is not followed by an assistant turn
+      // (captured: [user, system, user] -> 400). The ack turn is synthetic; it is
+      // appended after the cached prefix, so the prefix bytes are unchanged.
+      const ack = { role: "assistant", content: [{ type: "text", text: cfg.ack ?? "Noted." }] };
+      const candidate = { ...body, messages: [...body.messages, ack, briefMessage(cfg.role ?? "user", block)] };
       if (!verifyCacheSafe(detectCacheBoundary(body), candidate)) return { action: "pass" };
       briefed.add(prompt);
       log("[pixel-brief-inject] injected", `role=${cfg.role ?? "user"}`, `chars=${context.length}`);
