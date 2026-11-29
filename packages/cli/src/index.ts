@@ -433,11 +433,23 @@ const cleanup = async () => {
   try { await server.stop(); } catch {}
   try { await controlPlane.close(); } catch {}
 };
-process.on("SIGINT", () => { cleanup().finally(() => process.exit(130)); });
-process.on("SIGTERM", () => { cleanup().finally(() => process.exit(143)); });
+// Teardown has a hard deadline: a step that waits on an open connection must not
+// keep the wrapper alive after the harness has exited (observed: answer printed,
+// process still alive until the caller's timeout).
+const TEARDOWN_DEADLINE_MS = 5_000;
+const finishThen = (exit: () => void) => {
+  const deadline = setTimeout(() => {
+    log("[looper] teardown deadline reached; exiting without waiting for cleanup");
+    exit();
+  }, TEARDOWN_DEADLINE_MS);
+  cleanup().catch(() => {}).finally(() => { clearTimeout(deadline); exit(); });
+};
+
+process.on("SIGINT", () => finishThen(() => process.exit(130)));
+process.on("SIGTERM", () => finishThen(() => process.exit(143)));
 
 handle.child.on("exit", (code, signal) => {
-  cleanup().finally(() => {
+  finishThen(() => {
     if (signal) process.kill(process.pid, signal as NodeJS.Signals);
     process.exit(code ?? 0);
   });
