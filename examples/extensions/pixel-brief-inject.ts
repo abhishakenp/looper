@@ -197,14 +197,19 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
   const buildBlock = async (prompt: string): Promise<string | undefined> => {
     const plan = parseHook(await run(["looper-hook", "--event", "prompt-submit", "--json", "--metrics", "off"]));
     const args = plan && actionArgs(plan, prompt);
-    if (!args) return undefined;
+    if (!args) { log("[pixel-brief-inject] no brief action", `plan=${!!plan}`); return undefined; }
+    // `pixel brief` has an internal 750 ms deadline and returns brief: null when it
+    // misses it. That happens under concurrent load (measured 0/10 with three other
+    // pixel calls running; 10/10 alone). So the brief is optional, and the parts with
+    // no deadline (spans, retrieval, history, git) carry the block.
     const [brief, spans, retrieval] = await Promise.all([
-      run(args).then(briefText),
+      run(args).then(briefText).catch(() => ""),
       spanPacks(prompt, run),
       cfg.retrieval === false ? Promise.resolve("") : retrievalPack(prompt, runSlow, git),
     ]);
-    if (!brief) return undefined;
+    if (!brief) log("[pixel-brief-inject] brief null (deadline)", `spans=${spans.length}`, `retrieval=${retrieval.length}`);
     const context = [brief, spans, retrieval].filter(Boolean).join("\n\n");
+    if (!context) { log("[pixel-brief-inject] no context from pixel", `prompt=${prompt.slice(0, 40)}`); return undefined; }
     return turnBlock(context, prompt);
   };
 
