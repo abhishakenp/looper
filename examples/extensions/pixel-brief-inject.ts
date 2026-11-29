@@ -1,14 +1,22 @@
 /**
- * Pixel brief injection — the built-in anti-wandering layer, no fallback.
+ * Pixel context injection for the model's request — the context-engineering layer.
  *
- * Asks `pixel looper-hook --event prompt-submit` for the action list, executes
- * the returned pixel command (`brief <prompt> --json --parts 3`), and injects
- * the returned `brief` — exact HEAD source, line-numbered, with the directive
- * "Answer from this context. Use a tool only if something you need is not
- * shown above" — AFTER the cache boundary. No hand-rolled source supply.
+ * For each user turn (a request whose last user message carries typed text), the
+ * extension gathers pixel evidence in parallel (Promise.all) and appends ONE block
+ * after the cache boundary:
+ *   brief (pixel looper-hook -> pixel brief --json)
+ *   + exact source for prompt identifiers (find-symbol / pack-context / search-content)
+ *   + chained retrieval (search-meaning -> list-signatures on its files;
+ *     search-history; git status).
+ * The block ends with the user's request verbatim, so the model sees the request last.
+ *
+ * Every later request of the SAME turn (tool-result rounds) re-sends the identical
+ * block: Claude Code rebuilds each request from its own history, which never holds
+ * the proxy's insertion, so a once-only injection vanishes after the first tool call.
  */
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { parseBody, detectCacheBoundary, verifyCacheSafe } from "looper-core";
+
 
 export const BRIEF_KEY = "pixel-brief";
 
@@ -32,32 +40,79 @@ export const symbolUids = (name: string, findOutput: string): string[] =>
     .filter(cols => cols[1] === name && cols[3])
     .map(cols => cols[3]);
 
+export type Run = (args: string[]) => Promise<string>;
+
 /**
- * Source for every prompt identifier, in prompt order, until SPAN_CAP_CHARS:
+ * Source for every prompt identifier, in parallel, then assembled in prompt order
+ * until SPAN_CAP_CHARS:
  * - a symbol that resolves exactly -> its whole pack (`pack-context`);
  * - no symbol (top-level code, config keys) -> text windows around each hit
- *   (`search-content -F --context`), so the code is shown, not silently absent;
- * - no hit at all -> an explicit NOT FOUND line. Silence read as "not in the code".
+ *   (`search-content -F --context`);
+ * - no hit at all -> an explicit NOT FOUND line.
  */
 export const SPAN_CONTEXT_LINES = 8;
-export const spanPacks = (prompt: string, run: (args: string[]) => string): string => {
+export const spanPacks = async (prompt: string, run: Run): Promise<string> => {
+  const names = promptIdentifiers(prompt);
+  const perName = await Promise.all(names.map(async name => {
+    const uids = symbolUids(name, await run(["find-symbol", name]));
+    if (uids.length) {
+      const packs = await Promise.all(uids.map(uid => run(["pack-context", uid])));
+      return packs.map(p => p.trimEnd()).filter(Boolean);
+    }
+    const hits = (await run(["search-content", "-F", name, "--context", String(SPAN_CONTEXT_LINES), "--limit", "40"])).trimEnd();
+    return [hits ? `[search ${name}]\n${hits}` : `[search ${name}] NOT FOUND in the index`];
+  }));
   const parts: string[] = [];
   let used = 0;
-  const add = (text: string) => {
-    if (!text || used + text.length > SPAN_CAP_CHARS) return;
+  for (const text of perName.flat()) {
+    if (!text || used + text.length > SPAN_CAP_CHARS) continue;
     parts.push(text);
     used += text.length;
-  };
-  for (const name of promptIdentifiers(prompt)) {
-    const uids = symbolUids(name, run(["find-symbol", name]));
-    if (uids.length) {
-      for (const uid of uids) add(run(["pack-context", uid]).trimEnd());
-      continue;
-    }
-    const hits = run(["search-content", "-F", name, "--context", String(SPAN_CONTEXT_LINES), "--limit", "40"]).trimEnd();
-    add(hits ? `[search ${name}]\n${hits}` : `[search ${name}] NOT FOUND in the index`);
   }
   return parts.length ? `[PIXEL:SPANS] exact source for the identifiers this prompt names\n\n${parts.join("\n\n")}` : "";
+};
+
+/** Uniform retrieval, no routing: the same chain runs for every prompt. */
+export const RETRIEVAL_HOPS = 3;
+export const RETRIEVAL_CAP_CHARS = 8_000;
+
+/** File paths from `pixel search-meaning` hit rows: `  n. RRF x  cosine y  path : "..."`. */
+export const meaningFiles = (out: string): string[] =>
+  [...new Set(out.split("\n").map(l => l.match(/^\s*\d+\.\s+RRF [\d.]+\s+cosine [\d.]+\s+(\S+)\s+:/)?.[1]).filter((p): p is string => !!p))];
+
+/** Commit rows from `pixel search-history`: `sha date subject`. */
+export const historyRows = (out: string): string[] =>
+  out.split("\n").filter(l => /^[0-9a-f]{7,}\s+\d{4}-\d{2}-\d{2}\s/.test(l));
+
+/**
+ * Chained retrieval: hop 1 = meaning search over the prompt, and independently
+ * history + working-tree state; hop 2 = skeletons of hop 1's files, in parallel.
+ * Each section is capped to its own budget, bounded by RETRIEVAL_CAP_CHARS.
+ */
+export const retrievalPack = async (prompt: string, run: Run, git: (args: string[]) => Promise<string>): Promise<string> => {
+  const [meaning, historyOut, status] = await Promise.all([
+    run(["search-meaning", prompt, "--limit", "8"]),
+    run(["search-history", prompt, "--limit", "6"]),
+    git(["status", "--short"]),
+  ]);
+  const files = meaningFiles(meaning).slice(0, RETRIEVAL_HOPS);
+  const signatures = await Promise.all(files.map(f => run(["list-signatures", f])));
+  const sections: Array<[string, string, number]> = [
+    ["search-meaning", meaning, 2_000],
+    ...files.map((f, i): [string, string, number] => [`signatures ${f}`, signatures[i], 1_500]),
+    ["search-history", historyRows(historyOut).join("\n"), 1_200],
+    ["git status", status, 800],
+  ];
+  const parts: string[] = [];
+  let used = 0;
+  for (const [title, body, own] of sections) {
+    const left = Math.min(own, RETRIEVAL_CAP_CHARS - used);
+    const text = body.trimEnd().slice(0, Math.max(0, left));
+    if (!text) continue;
+    parts.push(`[${title}]\n${text}`);
+    used += text.length;
+  }
+  return parts.length ? `[PIXEL:RETRIEVAL] uniform retrieval for this prompt\n\n${parts.join("\n\n")}` : "";
 };
 
 export interface HookPlan { actions: Array<{ type: string; args: string[] }>; injected?: string }
@@ -92,9 +147,7 @@ export function briefText(raw: string): string {
 /**
  * The prompt the user typed: the last non-empty text block of the last user
  * message. Harnesses put system reminders in earlier blocks of that message.
- * A tool-result turn is not a prompt, even though its user message still carries
- * reminder text: it yields "". Injecting there re-sent the brief every tool round
- * and stalled the run (captured: 2 injections, 3 tool calls, then hang).
+ * A tool-result turn is not a new prompt; it yields "" and reuses the turn's block.
  */
 export const lastPrompt = (body: any): string => {
   const user = [...(Array.isArray(body?.messages) ? body.messages : [])].reverse().find((m: any) => m?.role === "user");
@@ -106,11 +159,15 @@ export const lastPrompt = (body: any): string => {
 };
 
 /**
- * The injected brief as a NEW trailing message. Appending a message never changes
+ * The injected block as a NEW trailing message. Appending a message never changes
  * the cached prefix, so the cache check holds for any role/format; the role is
  * config (`cfg.role`), tested rather than assumed.
  */
 export const briefMessage = (role: string, text: string) => ({ role, content: [{ type: "text", text }] });
+
+/** The block the model reads: evidence first, the user's request verbatim last. */
+export const turnBlock = (context: string, prompt: string): string =>
+  `<looper:${BRIEF_KEY}>\n${context}\n</looper:${BRIEF_KEY}>\n\nRequest: ${prompt}`;
 
 export default function pixelBriefInject({ on, log, config, effect }: any) {
   const cfg: Record<string, any> = config || {};
@@ -119,41 +176,59 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
   const timeoutMs = Number(cfg.timeoutMs) || 12_000;
   effect(() => log("[pixel-brief-inject] unloaded"));
 
-  const run = (args: string[]) => execFileSync(pixel, args, {
-    encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 4 * 1024 * 1024,
+  // Failures must say why, and stdin is closed at once: pixel waits for EOF on an open
+  // stdin and hangs until the timeout (measured: 12009 ms open vs 62 ms closed).
+  const exec = (bin: string, args: string[], timeout: number) => new Promise<string>((resolve, reject) => {
+    const child = execFile(bin, args, { encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (!err) return resolve(stdout);
+      const why = err.killed ? `timeout ${timeout}ms` : `exit ${(err as any).code ?? (err as any).signal}`;
+      reject(new Error(`${bin} ${args[0]} ${why}: ${String(stderr || err.message).trim().slice(0, 300)}`));
+    });
+    child.stdin?.end();
   });
-  // One brief per prompt. The harness never stores what the proxy injected, so the
-  // prompt re-appears in later requests of the same turn; the tag check can't see it.
-  const briefed = new Set<string>();
+  const run: Run = args => exec(pixel, args, timeoutMs);
+  // Retrieval runs cold embeddings and history indexes on first use: allow longer.
+  const runSlow: Run = args => exec(pixel, args, Number(cfg.retrievalTimeoutMs) || 60_000);
+  const git = (args: string[]) => exec("git", args, timeoutMs);
+
+  // The current turn: its prompt and the block every request of that turn carries.
+  let turn: { prompt: string; block: string } | undefined;
+
+  const buildBlock = async (prompt: string): Promise<string | undefined> => {
+    const plan = parseHook(await run(["looper-hook", "--event", "prompt-submit", "--json", "--metrics", "off"]));
+    const args = plan && actionArgs(plan, prompt);
+    if (!args) return undefined;
+    const [brief, spans, retrieval] = await Promise.all([
+      run(args).then(briefText),
+      spanPacks(prompt, run),
+      cfg.retrieval === false ? Promise.resolve("") : retrievalPack(prompt, runSlow, git),
+    ]);
+    if (!brief) return undefined;
+    const context = [brief, spans, retrieval].filter(Boolean).join("\n\n");
+    return turnBlock(context, prompt);
+  };
 
   on("request", async (msg: any) => {
     try {
       const body = parseBody(msg?.req?.body);
       if (!body || body.__sse || !Array.isArray(body.messages)) return { action: "pass" };
-      // prompt-submit semantics: a turn that carries typed text. Tool-result turns have none.
-      const prompt = lastPrompt(body);
-      if (!prompt || prompt.trim().length < 4 || briefed.has(prompt)) return { action: "pass" };
-
-      const plan = parseHook(run(["looper-hook", "--event", "prompt-submit", "--json", "--metrics", "off"]));
-      if (!plan) return { action: "pass" };
-      const args = actionArgs(plan, prompt);
-      if (!args) return { action: "pass" };
-      const brief = briefText(run(args));
-      if (!brief) return { action: "pass" };
-
-      const spans = spanPacks(prompt, run);
-      const context = spans ? `${brief}\n\n${spans}` : brief;
-      const tag = `<looper:${BRIEF_KEY}>`;
-      if (JSON.stringify(body.messages).includes(tag)) return { action: "pass" };
-      const block = `${tag}\n${context}\n</looper:${BRIEF_KEY}>`;
+      const typed = lastPrompt(body);
+      if (typed && typed.trim().length >= 4 && turn?.prompt !== typed) {
+        const block = await buildBlock(typed);
+        if (!block) { turn = undefined; return { action: "pass" }; }
+        turn = { prompt: typed, block };
+      }
+      if (!turn) return { action: "pass" };
+      // Claude Code never stores the injection, so the tag check can only guard the
+      // single request it is sent on.
+      if (JSON.stringify(body.messages).includes(`<looper:${BRIEF_KEY}>`)) return { action: "pass" };
       // The API rejects a system message that is not followed by an assistant turn
       // (captured: [user, system, user] -> 400). The ack turn is synthetic; it is
       // appended after the cached prefix, so the prefix bytes are unchanged.
       const ack = { role: "assistant", content: [{ type: "text", text: cfg.ack ?? "Noted." }] };
-      const candidate = { ...body, messages: [...body.messages, ack, briefMessage(cfg.role ?? "user", block)] };
+      const candidate = { ...body, messages: [...body.messages, ack, briefMessage(cfg.role ?? "user", turn.block)] };
       if (!verifyCacheSafe(detectCacheBoundary(body), candidate)) return { action: "pass" };
-      briefed.add(prompt);
-      log("[pixel-brief-inject] injected", `role=${cfg.role ?? "user"}`, `chars=${context.length}`);
+      log("[pixel-brief-inject] injected", `role=${cfg.role ?? "user"}`, `chars=${turn.block.length}`, `turnRequest=${typed ? "new" : "reused"}`);
       return { action: "mutate", request: { body: JSON.stringify(candidate) } } as any;
     } catch (e) {
       log("[pixel-brief-inject] fail-open", String(e).slice(0, 180));

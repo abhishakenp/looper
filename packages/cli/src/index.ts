@@ -448,9 +448,16 @@ const finishThen = (exit: () => void) => {
 process.on("SIGINT", () => finishThen(() => process.exit(130)));
 process.on("SIGTERM", () => finishThen(() => process.exit(143)));
 
-handle.child.on("exit", (code, signal) => {
+// The harness can exit while spawnProxied is still waiting for mitmdump readiness
+// (up to readyTimeoutMs). That 'exit' fires before this listener exists and is lost,
+// so the wrapper waited forever. Check the already-exited state after attaching.
+const onHarnessExit = (code: number | null, signal: NodeJS.Signals | null) => {
   finishThen(() => {
     if (signal) process.kill(process.pid, signal as NodeJS.Signals);
     process.exit(code ?? 0);
   });
-});
+};
+handle.child.on("exit", onHarnessExit);
+if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
+  onHarnessExit(handle.child.exitCode, handle.child.signalCode as NodeJS.Signals | null);
+}
