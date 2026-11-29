@@ -33,21 +33,31 @@ export const symbolUids = (name: string, findOutput: string): string[] =>
     .map(cols => cols[3]);
 
 /**
- * Symbol source packs for every prompt identifier that resolves exactly. Packs
- * are appended whole, in prompt order, until SPAN_CAP_CHARS. Empty when nothing resolves.
+ * Source for every prompt identifier, in prompt order, until SPAN_CAP_CHARS:
+ * - a symbol that resolves exactly -> its whole pack (`pack-context`);
+ * - no symbol (top-level code, config keys) -> text windows around each hit
+ *   (`search-content -F --context`), so the code is shown, not silently absent;
+ * - no hit at all -> an explicit NOT FOUND line. Silence read as "not in the code".
  */
+export const SPAN_CONTEXT_LINES = 8;
 export const spanPacks = (prompt: string, run: (args: string[]) => string): string => {
-  const packs: string[] = [];
+  const parts: string[] = [];
   let used = 0;
+  const add = (text: string) => {
+    if (!text || used + text.length > SPAN_CAP_CHARS) return;
+    parts.push(text);
+    used += text.length;
+  };
   for (const name of promptIdentifiers(prompt)) {
-    for (const uid of symbolUids(name, run(["find-symbol", name]))) {
-      const pack = run(["pack-context", uid]).trimEnd();
-      if (!pack || used + pack.length > SPAN_CAP_CHARS) continue;
-      packs.push(pack);
-      used += pack.length;
+    const uids = symbolUids(name, run(["find-symbol", name]));
+    if (uids.length) {
+      for (const uid of uids) add(run(["pack-context", uid]).trimEnd());
+      continue;
     }
+    const hits = run(["search-content", "-F", name, "--context", String(SPAN_CONTEXT_LINES), "--limit", "40"]).trimEnd();
+    add(hits ? `[search ${name}]\n${hits}` : `[search ${name}] NOT FOUND in the index`);
   }
-  return packs.length ? `[PIXEL:SPANS] exact source for the symbols this prompt names\n\n${packs.join("\n\n")}` : "";
+  return parts.length ? `[PIXEL:SPANS] exact source for the identifiers this prompt names\n\n${parts.join("\n\n")}` : "";
 };
 
 export interface HookPlan { actions: Array<{ type: string; args: string[] }>; injected?: string }
