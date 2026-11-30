@@ -161,7 +161,7 @@ export const lastPrompt = (body: any): string => {
 /**
  * The injected block as a NEW trailing message. Appending a message never changes
  * the cached prefix, so the cache check holds for any role/format; the role is
- * config (`cfg.role`), tested rather than assumed.
+ * role (`BRIEF_ROLE`), tested rather than assumed.
  */
 export const briefMessage = (role: string, text: string) => ({ role, content: [{ type: "text", text }] });
 
@@ -169,11 +169,15 @@ export const briefMessage = (role: string, text: string) => ({ role, content: [{
 export const turnBlock = (context: string, prompt: string): string =>
   `<looper:${BRIEF_KEY}>\n${context}\n</looper:${BRIEF_KEY}>\n\nRequest: ${prompt}`;
 
-export default function pixelBriefInject({ on, log, config, effect }: any) {
-  const cfg: Record<string, any> = config || {};
-  if (cfg.enabled === false) return;
-  const pixel = cfg.pixel || process.env.PIXEL_BIN || "pixel";
-  const timeoutMs = Number(cfg.timeoutMs) || 12_000;
+/** Fixed defaults. No opt-in flags: the brief is always on (measured: fewer tool calls on repo-knowledge prompts). */
+export const PIXEL_TIMEOUT_MS = 12_000;
+export const RETRIEVAL_TIMEOUT_MS = 60_000;
+export const ACK_TEXT = "Noted.";
+export const BRIEF_ROLE = "user";
+
+export default function pixelBriefInject({ on, log, effect }: any) {
+  const pixel = process.env.PIXEL_BIN || "pixel";
+  const timeoutMs = PIXEL_TIMEOUT_MS;
   effect(() => log("[pixel-brief-inject] unloaded"));
 
   // Failures must say why, and stdin is closed at once: pixel waits for EOF on an open
@@ -188,7 +192,7 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
   });
   const run: Run = args => exec(pixel, args, timeoutMs);
   // Retrieval runs cold embeddings and history indexes on first use: allow longer.
-  const runSlow: Run = args => exec(pixel, args, Number(cfg.retrievalTimeoutMs) || 60_000);
+  const runSlow: Run = args => exec(pixel, args, RETRIEVAL_TIMEOUT_MS);
   const git = (args: string[]) => exec("git", args, timeoutMs);
 
   // The current turn: its prompt and the block every request of that turn carries.
@@ -206,7 +210,7 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
       run(args).then(briefText).catch(() => ""),
       // Each section fails alone: one pixel error must not drop the whole block.
       spanPacks(prompt, run).catch(e => { log("[pixel-brief-inject] spans failed", String(e).slice(0, 180)); return ""; }),
-      cfg.retrieval === false ? Promise.resolve("") : retrievalPack(prompt, runSlow, git).catch(e => { log("[pixel-brief-inject] retrieval failed", String(e).slice(0, 180)); return ""; }),
+      retrievalPack(prompt, runSlow, git).catch(e => { log("[pixel-brief-inject] retrieval failed", String(e).slice(0, 180)); return ""; }),
     ]);
     if (!brief) log("[pixel-brief-inject] brief null (deadline)", `spans=${spans.length}`, `retrieval=${retrieval.length}`);
     const context = [brief, spans, retrieval].filter(Boolean).join("\n\n");
@@ -231,10 +235,10 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
       // The API rejects a system message that is not followed by an assistant turn
       // (captured: [user, system, user] -> 400). The ack turn is synthetic; it is
       // appended after the cached prefix, so the prefix bytes are unchanged.
-      const ack = { role: "assistant", content: [{ type: "text", text: cfg.ack ?? "Noted." }] };
-      const candidate = { ...body, messages: [...body.messages, ack, briefMessage(cfg.role ?? "user", turn.block)] };
+      const ack = { role: "assistant", content: [{ type: "text", text: ACK_TEXT }] };
+      const candidate = { ...body, messages: [...body.messages, ack, briefMessage(BRIEF_ROLE, turn.block)] };
       if (!verifyCacheSafe(detectCacheBoundary(body), candidate)) return { action: "pass" };
-      log("[pixel-brief-inject] injected", `role=${cfg.role ?? "user"}`, `chars=${turn.block.length}`, `turnRequest=${typed ? "new" : "reused"}`);
+      log("[pixel-brief-inject] injected", `chars=${turn.block.length}`, `turnRequest=${typed ? "new" : "reused"}`);
       return { action: "mutate", request: { body: JSON.stringify(candidate) } } as any;
     } catch (e) {
       log("[pixel-brief-inject] fail-open", String(e).slice(0, 180));

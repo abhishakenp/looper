@@ -42,12 +42,18 @@ Measurement setup (all runs): pinned copy of `iris-mama` at `b681c9e`, `git chec
 | Brief (`pixel looper-hook` → `pixel brief`) | v2, repo-knowledge prompts: p1 2→0, p8 1→0, p9 3→0 tool calls; p6 15→0 (answered without acting) | Kept. Measured benefit on repo-knowledge prompts. Did not help on live-machine state (p2), execution/validation (p5), tool discovery (p3). |
 | Per-turn block reuse (tool-result rounds) | Brief reached 1 of 17 requests before the fix, 13 of 13 after | Kept. Required for the brief to apply at all. |
 | Each section fails alone (fail-soft) | Fail-open from one pixel error dropped the whole block (1 of 3 reps) | Kept. Bug fix, not a feature. |
-| Spans (`find-symbol`/`pack-context`/`search-content`) and retrieval (`search-meaning`, `search-history`, `git status`) | Not measured in isolation. Part of the brief arm above. | **UNMEASURED.** Next to test: brief on with spans/retrieval off, same prompts. |
+| Spans (`find-symbol`/`pack-context`/`search-content`) | Not measured in isolation. Part of the brief arm above. | **UNMEASURED.** Kept as part of the shipped block. |
+| Retrieval (`search-meaning`, `search-history`, `git status`) | Ablation, 6 prompts, n=1 per cell. Retrieval on / off tool calls: p1 0/0, p2 5/8, p5 3/17, p6 4/19, p8 0/0, p9 3/2. Totals 15 vs 46. Same config varied a lot between batches (p5 16 in v2, 3 now; p6 0 in v2, 4 now). | **Kept, not proven.** Direction favours retrieval on p5/p6, but n=1 with swings of this size is not a measured benefit. Next test: n≥5 per arm on p5, p6, p2. |
 | `pixel-affected` plugin (test/typecheck selection) | Validated for correctness against the bundler on 3 looper changes. No LLM tool-call measurement. | **UNMEASURED for the model.** Kept as a deterministic tool; not wired into the injector. |
 
 ## Operational facts at removal time
 - The live `~/.looper/config.json` has `pixel-brief-inject` set to `enabled: false`. The injector was not active in normal sessions; all measurements used a per-run `LOOPER_CONFIG` override.
 - `pixel-toolbelt.ts` (references `recall context`) is not in the extensions list and is inactive.
+
+## Defaults (set 2026-11-30)
+- Brief injector: always on. The `enabled` flag and every other config knob are removed; timeouts, ack text and role are constants. The global `~/.looper/config.json` entry was removed (backup: `config.json.bak-pre-brief-default`).
+- Memory and live state: removed (above).
+- Retrieval and spans: kept; see the table for what is and isn't proven.
 
 ## Rules for next time
 1. A feature needs a measured, repeated benefit before it ships, and it needs a default-off config until then.
