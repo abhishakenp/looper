@@ -28,7 +28,7 @@ export interface Proc { pid: number; ppid: number; cpu: number; rssKB: number; e
 export const parsePs = (out: string, filter?: RegExp): Proc[] =>
   out.split("\n").slice(1).map(l => l.trim()).filter(Boolean).map(l => {
     const m = l.match(/^(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(\S+)\s+(.*)$/);
-    return m ? { pid: +m[1], ppid: +m[2], cpu: +m[3], rssKB: +m[4], etime: m[5], cmd: redact(m[6]) } : null;
+    return m ? { pid: +m[1], ppid: +m[2], cpu: +m[3], rssKB: +m[4], etime: m[5], cmd: redact(m[6]).slice(0, 160) } : null;
   }).filter((p): p is Proc => !!p && (!filter || filter.test(p.cmd))).sort((a, b) => b.rssKB - a.rssKB);
 
 /** Parse `lsof -iTCP -sTCP:LISTEN -P -n`: command, pid, user, address. */
