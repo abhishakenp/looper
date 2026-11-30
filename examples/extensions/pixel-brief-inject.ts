@@ -137,8 +137,10 @@ export const memoryPack = async (prompt: string, run: Run): Promise<string> => {
  */
 export const LIVE_PATTERN = "\\b(process(es)?|ports?|listen(ing)?|services?|daemons?|launchd|memory|ram|cpu|resources?|running|duplicates?|zombies?|leaks?)\\b";
 export const LIVE_CAP_CHARS = 4_000;
-export const livePack = async (prompt: string, run: Run, pattern: string = LIVE_PATTERN): Promise<string> => {
+export const LIVE_HINT = "[PIXEL:LIVE] this prompt is about running machine state. Read-only tool: `pixel live processes|ports|services [--filter <regex>] [--limit N]` returns the live snapshot as JSON.";
+export const livePack = async (prompt: string, run: Run, pattern: string = LIVE_PATTERN, mode: "data" | "hint" = "data"): Promise<string> => {
   if (!new RegExp(pattern, "i").test(prompt)) return "";
+  if (mode === "hint") return LIVE_HINT;
   const out = (await run(["live", "all", "--limit", "8"])).trimEnd().slice(0, LIVE_CAP_CHARS);
   return out ? `[PIXEL:LIVE] live machine state, read-only snapshot\n${out}` : "";
 };
@@ -232,10 +234,11 @@ export default function pixelBriefInject({ on, log, config, effect }: any) {
     // no deadline (spans, retrieval, history, git) carry the block.
     const [brief, spans, retrieval, memory, live] = await Promise.all([
       run(args).then(briefText).catch(() => ""),
-      spanPacks(prompt, run),
-      cfg.retrieval === false ? Promise.resolve("") : retrievalPack(prompt, runSlow, git),
+      // Each section fails alone: one pixel error must not drop the whole block.
+      spanPacks(prompt, run).catch(e => { log("[pixel-brief-inject] spans failed", String(e).slice(0, 180)); return ""; }),
+      cfg.retrieval === false ? Promise.resolve("") : retrievalPack(prompt, runSlow, git).catch(e => { log("[pixel-brief-inject] retrieval failed", String(e).slice(0, 180)); return ""; }),
       cfg.memory === false ? Promise.resolve("") : memoryPack(prompt, runSlow).catch(() => ""),
-      cfg.live === true ? livePack(prompt, run, cfg.livePattern ?? LIVE_PATTERN).catch(() => "") : Promise.resolve(""),
+      cfg.live === true ? livePack(prompt, run, cfg.livePattern ?? LIVE_PATTERN, cfg.liveMode ?? "data").catch(() => "") : Promise.resolve(""),
     ]);
     if (!brief) log("[pixel-brief-inject] brief null (deadline)", `spans=${spans.length}`, `retrieval=${retrieval.length}`, `memory=${memory.length}`);
     const context = [brief, spans, retrieval, memory, live].filter(Boolean).join("\n\n");
